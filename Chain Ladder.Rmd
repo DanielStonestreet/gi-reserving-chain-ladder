@@ -1,0 +1,188 @@
+---
+title: 'Chain Ladder Reserving: Taylor & Ashe Triangle'
+author: "Daniel Stonestreet"
+date: "2026-12-04"
+output: github_document
+---
+
+```{r setup, include=FALSE}
+options(width = 120)
+knitr::opts_chunk$set(echo = TRUE, comment = NA)
+suppressPackageStartupMessages(library(ChainLadder))
+```
+
+Reserving means using models to estimate how much an insurer will still have to pay on accidents that have already occurred.
+
+The chain ladder method is a standard way of estimating the reserve.
+
+In this project I use the Taylor & Ashe Triangle (1983). This is a 10 x 10 cumulative triangle of claims data. It is the standard benchmark dataset for testing reserving methods.
+
+This project builds the chain ladder from first principles and reconciles it with the ChainLadder package. Then it takes a more detailed look at comparing averaging methods.
+
+## Data 
+
+```{r}
+library(ChainLadder)
+
+tri <- GenIns     #The Taylor & Ashe triangle
+tri
+```
+
+## Age-to-age factors
+
+```{r, echo=TRUE, eval=TRUE}
+rows <- !is.na(tri[,2])
+num <- sum(tri[rows, 2])
+den <- sum(tri[rows, 1])
+f1 <- num/den
+rows <- !is.na(tri[,3])
+num <- sum(tri[rows, 3])
+den <- sum(tri[rows, 2])
+f2 <- num/den
+
+# We can simplify this process with a loop
+
+f <- numeric(9)  # 9 empty slots to store the factors
+for(i in 1:9) {
+  rows <- !is.na(tri[,i+1])
+  num <- sum(tri[rows, i+1])
+  den <- sum(tri[rows, i])
+  f[i] <- num/den
+}
+f
+```
+
+The factors fall towards 1 across development years. This reflects most of the cost coming earlier on, closer to when the accident occurs. This is consistent with long-tailed business.
+
+Factor 8 (1.076555) is higher than factor 7 (1.053874). The pattern isn't perfectly smooth. These later factors are based on fewer accident years so are less reliable.
+
+## Cumulative development factors (CDFs)
+
+```{r}
+# f stores all the factors from 1 to 9. Multiplying these factors gets the CDF.
+
+# For accident year 10 CDF we multiply all the factors
+prod(f)
+
+# For accident year 9 CDF we exclude factor 1
+prod(f[2:9])
+
+# We can simplify this process with a loop
+cdf <- rep(1, 10)   # Makes cdf a vector full of 1s rather than 0s to avoid the NA issue with year 1
+for (i in 2:10) {
+  cdf[i] <- prod(f[(11-i):9])
+}
+cdf
+```
+
+## Ultimates and Reserves
+
+```{r}
+# First need to define a vector of the paid to date amounts for each accident year.
+paid <- numeric(10)
+for (i in 1:10) {
+  paid[i] <- tri[i,(11-i)]
+}
+paid
+# Ultimate = paid to date x CDF
+ult <- paid*cdf
+ult
+# Reserve = Ultimate - Paid to date
+res <- ult - paid
+res
+# Total reserve
+sum(res)
+```
+
+
+## Comparing these results with those in the ChainLadder package 
+
+Using the Mack model (1993)
+```{r}
+mack <- MackChainLadder(tri)
+mack
+```
+
+This shows the total IBNR (Incurred But Not Reported) figure as 18,680,855.61, which matches the value I found for the total reserve. 
+
+To find the exact difference I will run
+
+```{r}
+sum(res) - sum(mack$FullTriangle[,10]-paid)   # My total reserve - Mack total IBNR 
+```
+
+This result of -1.12 x 10^-8^ is just floating-point rounding so my calculation from first principles using the Taylor & Ashe triangle data reconciles.
+
+## Simple-average vs volume-weighted
+
+The factors I have calculated are volume weighted meaning bigger accident years have more influence. 
+
+I will now calculate the simple-average factors which come from finding the ratio of each accident year and averaging them.
+
+```{r}
+f_sa <- numeric(9)
+for (i in 1:9) {
+  rows <- !is.na(tri[,i+1])
+  ratios <- tri[rows,(i+1)]/tri[rows,i]
+  f_sa[i] <- mean(ratios)
+}
+f_sa
+```
+
+Comparing these side by side with the volume-weighted factors we get
+
+```{r, echo=FALSE}
+knitr::kable(
+  data.frame(development = paste0(1:9, "-", 2:10),
+             volume_weighted = f, simple_average = f_sa, difference = f_sa - f),
+  digits = 4
+)
+```
+
+The first factor is the one with the largest difference between the two types of factors. This is because factor 1 corresponds to the earliest, most volatile stage of development when individual years' ratios swing significantly. Therefore the type of average you take will matter more. 
+
+Factor 9 is identical using both averages as only accident year 1 has data for development year 10. With one value, the simple-average and volume-weighted average are calculated the same way.
+
+I will now find the ultimate and reserve using the simple-average factors.
+
+```{r}
+cdf_sa <- rep(1, 10)   # Makes cdf_sa a vector full of 1s rather than 0s to avoid the NA issue with year 1
+for (i in 2:10) {
+  cdf_sa[i] <- prod(f_sa[(11-i):9])
+}
+# Ultimate = paid to date x CDF
+ult_sa <- paid*cdf_sa
+# Reserve = Ultimate - Paid to date
+res_sa <- ult_sa - paid
+# Total reserve
+sum(res_sa)
+```
+
+The simple-average total reserve is 18,883,073.
+
+```{r}
+sum(res_sa) - sum(res)                 # raw difference
+(sum(res_sa) - sum(res)) / sum(res)    # as a proportion
+```
+
+The simple average gives a higher reserve but the difference is relatively small compared to the total at a proportion of ~ 1%, about 202,000.
+
+The table below shows the reserves from the different averages
+
+```{r, echo=FALSE}
+knitr::kable(
+  data.frame(accident_year = 1:10, volume_weighted = res, simple_average = res_sa, difference = res_sa - res), digits = 0, format.args = list(big.mark = ",")
+)
+```
+
+Accident year 10 (the latest accident year) contributes most of the difference. This is because accident year 10 is the only one that uses factor 1 and as shown earlier, factor 1 is the factor with the largest difference between simple-average and volume-weighted average. Because year 10's CDF is about 14, any change in factor 1 will be magnified significantly in its ultimate.
+
+Some accident years (3-5) show slightly lower reserves using simple average which partially offsets the overall increase.
+
+## Conclusion
+
+Comparing the two types of averages for the factors, volume-weighted is the standard approach but it means accident years with a higher volume have more influence. Simple average stops one huge year from dominating but it means every year counts just as much so this would include small years with higher noise. 
+
+However, the result was only different by about 1% so for this triangle the reserve is not very sensitive to the method of averaging. Furthermore, the Mack model gives a standard error of about 2.44 million on the total reserve. The 202,000 difference from different averaging methods is less than a tenth of that, so the choice of method is small compared with the uncertainty in the estimate.
+
+I would use the volume-weighted factors as they are the standard approach and give more weight to years with more data.
